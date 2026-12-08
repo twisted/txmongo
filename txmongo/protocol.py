@@ -23,7 +23,8 @@ import struct
 import warnings
 from abc import ABCMeta, abstractmethod
 from dataclasses import dataclass, field
-from hashlib import sha1
+from functools import partial
+from hashlib import pbkdf2_hmac as _hi
 from random import SystemRandom
 from typing import Dict, List, Optional
 
@@ -34,9 +35,12 @@ from pymongo.errors import (
     ConfigurationError,
     ConnectionFailure,
     CursorNotFound,
+    DocumentTooLarge,
     NotPrimaryError,
     OperationFailure,
 )
+from pymongo.saslprep import saslprep
+from pymongo.synchronous import auth
 from twisted.internet import defer, error, protocol
 from twisted.python import failure, log
 
@@ -45,40 +49,11 @@ from txmongo.pymongo_internals import _check_command_response
 from txmongo.sessions import ClientSession
 from txmongo.types import Document
 
-try:
-    from pymongo.synchronous import auth
-except ImportError:
-    # For pymongo <= 4.8
-    from pymongo import auth
-
-try:
-    from hashlib import pbkdf2_hmac as _hi
-except ImportError:
-
-    def _hi(hash_name, data, salt, iterations):
-        """A simple implementation of PBKDF2-HMAC."""
-        mac = hmac.HMAC(data, None, getattr(hashlib, hash_name))
-
-        def _digest(msg, mac=mac):
-            """Get a digest for msg."""
-            _mac = mac.copy()
-            _mac.update(msg)
-            return _mac.digest()
-
-        from_bytes = int.from_bytes
-        to_bytes = int.to_bytes
-
-        _u1 = _digest(salt + b"\x00\x00\x00\x01")
-        _ui = from_bytes(_u1, "big")
-        for _ in range(iterations - 1):
-            _u1 = _digest(_u1)
-            _ui ^= from_bytes(_u1, "big")
-        return to_bytes(_ui, mac.digest_size, "big")
-
-
 DEFAULT_MAX_BSON_SIZE = 16777216
 DEFAULT_MAX_WRITE_BATCH_SIZE = 1000
 DEFAULT_MAX_MESSAGE_SIZE = 48000000
+# Server accepts command documents this much larger than maxBsonObjectSize
+COMMAND_OVERHEAD = 16 * 1024
 
 
 INT_MAX = 2147483647
@@ -473,9 +448,9 @@ class MongoProtocol(MongoReceiverProtocol, MongoSenderProtocol):
     min_wire_version = None
     max_wire_version = None
 
-    max_bson_size = None
-    max_write_batch_size = None
-    max_message_size = None
+    max_bson_size = DEFAULT_MAX_BSON_SIZE
+    max_write_batch_size = DEFAULT_MAX_WRITE_BATCH_SIZE
+    max_message_size = DEFAULT_MAX_MESSAGE_SIZE
 
     def __init__(self):
         super().__init__()
@@ -561,6 +536,19 @@ class MongoProtocol(MongoReceiverProtocol, MongoSenderProtocol):
 
     def _send_raw_msg(self, msg: Msg) -> defer.Deferred[Optional[Msg]]:
         """Send OP_MSG and return result as Msg object (or None if not acknowledged)"""
+        # Check sizes before sending: oversized messages make the server drop the connection
+        max_cmd_size = self.max_bson_size + COMMAND_OVERHEAD
+        for key, docs in [("", [msg.body]), *msg.payload.items()]:
+            limit = self.max_bson_size if key == "documents" else max_cmd_size
+            for doc in docs:
+                if len(doc) > limit:
+                    return defer.fail(
+                        DocumentTooLarge(
+                            f"TxMongo: BSON document too large ({len(doc)} bytes), "
+                            f"the maximum size is {limit} bytes"
+                        )
+                    )
+
         request_id = self._send(msg)
         if msg.acknowledged:
             return self.__wait_for_reply_to(request_id)
@@ -653,9 +641,20 @@ class MongoProtocol(MongoReceiverProtocol, MongoSenderProtocol):
             Query(collection=cmd_collection, query=bson.encode(query))
         ).addCallback(lambda response: bson.decode(response.documents[0]))
 
+    def send_auth_command(self, database, command) -> defer.Deferred[dict]:
+        msg = Msg.create({**command, "$db": str(database)})
+        return self._send_raw_msg(msg).addCallback(lambda response: response.to_dict())
+
     @defer.inlineCallbacks
-    def authenticate_scram_sha1(self, database_name, username, password):
+    def authenticate_scram(self, database_name, username, password, mechanism):
         # Totally stolen from pymongo.auth
+        if mechanism == "SCRAM-SHA-256":
+            digestmod = hashlib.sha256
+            data = saslprep(password).encode("utf-8")
+        else:
+            digestmod = hashlib.sha1
+            data = auth._password_digest(username, password).encode("utf-8")
+
         user = username.replace("=", "=3D").replace(",", "=2C")
         nonce = base64.standard_b64encode(str(SystemRandom().random()).encode("ascii"))[
             2:
@@ -665,12 +664,16 @@ class MongoProtocol(MongoReceiverProtocol, MongoSenderProtocol):
         cmd = SON(
             [
                 ("saslStart", 1),
-                ("mechanism", "SCRAM-SHA-1"),
+                ("mechanism", mechanism),
                 ("autoAuthorize", 1),
                 ("payload", Binary(b"n,," + first_bare)),
             ]
         )
-        result = yield self.send_op_query_command(database_name, cmd)
+        result = yield self.send_auth_command(database_name, cmd)
+        if not result["ok"]:
+            raise MongoAuthenticationError(
+                "TxMongo: " + result.get("errmsg", "authentication failed.")
+            )
 
         server_first = result["payload"]
         parsed = auth._parse_scram_response(server_first)
@@ -682,23 +685,20 @@ class MongoProtocol(MongoReceiverProtocol, MongoSenderProtocol):
 
         without_proof = b"c=biws,r=" + rnonce
         salted_pass = _hi(
-            "sha1",
-            auth._password_digest(username, password).encode("utf-8"),
-            base64.standard_b64decode(salt),
-            iterations,
+            digestmod().name, data, base64.standard_b64decode(salt), iterations
         )
-        client_key = hmac.HMAC(salted_pass, b"Client Key", sha1).digest()
-        stored_key = sha1(client_key).digest()
+        client_key = hmac.HMAC(salted_pass, b"Client Key", digestmod).digest()
+        stored_key = digestmod(client_key).digest()
         auth_msg = b",".join((first_bare, server_first, without_proof))
-        client_sig = hmac.HMAC(stored_key, auth_msg, sha1).digest()
+        client_sig = hmac.HMAC(stored_key, auth_msg, digestmod).digest()
         client_proof = b"p=" + base64.standard_b64encode(
             auth._xor(client_key, client_sig)
         )
         client_final = b",".join((without_proof, client_proof))
 
-        server_key = hmac.HMAC(salted_pass, b"Server Key", sha1).digest()
+        server_key = hmac.HMAC(salted_pass, b"Server Key", digestmod).digest()
         server_sig = base64.standard_b64encode(
-            hmac.HMAC(server_key, auth_msg, sha1).digest()
+            hmac.HMAC(server_key, auth_msg, digestmod).digest()
         )
 
         cmd = SON(
@@ -708,7 +708,7 @@ class MongoProtocol(MongoReceiverProtocol, MongoSenderProtocol):
                 ("payload", Binary(client_final)),
             ]
         )
-        result = yield self.send_op_query_command(database_name, cmd)
+        result = yield self.send_auth_command(database_name, cmd)
 
         if not result["ok"]:
             raise MongoAuthenticationError("TxMongo: authentication failed.")
@@ -729,7 +729,7 @@ class MongoProtocol(MongoReceiverProtocol, MongoSenderProtocol):
                     ("payload", Binary(b"")),
                 ]
             )
-            result = yield self.send_op_query_command(database_name, cmd)
+            result = yield self.send_auth_command(database_name, cmd)
             if not (result["ok"] and result["done"]):
                 raise MongoAuthenticationError(
                     "TxMongo: SASL conversation failed to complete."
@@ -740,7 +740,7 @@ class MongoProtocol(MongoReceiverProtocol, MongoSenderProtocol):
         query = SON(
             [("authenticate", 1), ("mechanism", "MONGODB-X509"), ("user", username)]
         )
-        result = yield self.send_op_query_command("$external", query)
+        result = yield self.send_auth_command("$external", query)
         if not result["ok"]:
             raise MongoAuthenticationError(result["errmsg"])
         return result
@@ -754,12 +754,12 @@ class MongoProtocol(MongoReceiverProtocol, MongoSenderProtocol):
         yield self.__auth_lock.acquire()
 
         try:
-            if mechanism == "SCRAM-SHA-1":
-                auth_func = self.authenticate_scram_sha1
+            if mechanism in ("SCRAM-SHA-1", "SCRAM-SHA-256"):
+                auth_func = partial(self.authenticate_scram, mechanism=mechanism)
             elif mechanism == "MONGODB-X509":
                 auth_func = self.authenticate_mongo_x509
             elif mechanism == "DEFAULT":
-                auth_func = self.authenticate_scram_sha1
+                auth_func = partial(self.authenticate_scram, mechanism="SCRAM-SHA-1")
             else:
                 raise MongoAuthenticationError(
                     "TxMongo: Unknown authentication mechanism: {0}".format(mechanism)
