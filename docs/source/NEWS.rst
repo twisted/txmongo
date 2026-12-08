@@ -1,8 +1,8 @@
 Changelog
 =========
 
-Release UNRELEASED
-------------------
+Release 26.1.0 (2026-12-08)
+---------------------------
 
 API Changes
 ^^^^^^^^^^^
