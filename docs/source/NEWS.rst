@@ -10,6 +10,13 @@ API Changes
 - TxMongo now requires PyMongo 4.18.3 (fixes an out-of-bounds read in BSON decoding of
   malformed Regex elements) and therefore Python 3.9+.
 
+Bugfixes
+^^^^^^^^
+
+- `create_index()` and `ensure_index()` now accept `commit_quorum` and send it as a
+  top-level `createIndexes` command field. Previously it ended up in the index
+  specification and the server rejected it.
+
 Release 26.0.0 (2026-10-23)
 ---------------------------
 

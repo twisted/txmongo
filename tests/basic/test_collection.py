@@ -183,7 +183,7 @@ class TestCollectionMethods(unittest.TestCase):
             self.coll._database, "command", return_value=defer.succeed({})
         ) as command:
             yield self.coll.create_index(
-                qf.sort(qf.ASCENDING("hello")), commitQuorum="majority"
+                qf.sort(qf.ASCENDING("hello")), commit_quorum="majority"
             )
         command.assert_called_once_with(
             "createIndexes",

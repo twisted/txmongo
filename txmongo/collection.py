@@ -1458,8 +1458,8 @@ class Collection:
 
         # commitQuorum is a createIndexes command field, not an index option
         cmd_options = {}
-        if "commitQuorum" in kwargs:
-            cmd_options["commitQuorum"] = kwargs.pop("commitQuorum")
+        if "commit_quorum" in kwargs:
+            cmd_options["commitQuorum"] = kwargs.pop("commit_quorum")
 
         index.update(kwargs)
 
